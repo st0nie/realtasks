@@ -370,7 +370,7 @@ export class TaskManager {
 		this.events.changed();
 	}
 
-	/** Agent learned the terminal state (task_output without peek, task_wait, task_stop, bash result). */
+	/** Agent learned the terminal state (task_output without peek, task_stop, bash result). */
 	reveal(t: Task): void {
 		if (!t.running) this.markNotified(t.rec.id);
 	}
@@ -483,7 +483,7 @@ export class TaskManager {
 			this.notifier.queue({
 				id: r.id,
 				kind: "signal",
-				policy: "passive",
+				policy: r.userStarted ? "silent" : r.notify,
 				block: signalBlock(r.id, "stall", `No output for ${this.cfg.stallSeconds}s; last line looks like a prompt:\n${last}\n${hint}`),
 				summary: `${r.id} may be waiting for input`,
 				label: r.label,

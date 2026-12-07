@@ -10,7 +10,7 @@ import type { NotifyPolicy } from "../config.ts";
 import { formatForModel, readRange } from "../output.ts";
 import { recoverCommand } from "../rewrite.ts";
 import type { Runtime } from "../runtime.ts";
-import type { Task } from "../task.ts";
+import { DEFAULT_READY_TIMEOUT_MS, type Task } from "../task.ts";
 import { cleanOutput, lastLines } from "../text.ts";
 import type { ReadySpec } from "../types.ts";
 import { Container, Text } from "@earendil-works/pi-tui";
@@ -24,7 +24,7 @@ export const bashParams = Type.Object({
 	timeout: Type.Optional(
 		Type.Number({
 			description:
-				"Seconds to wait in the foreground (default 120, max 600). Still running then → it keeps running as a background task (never killed) and you are notified when it ends",
+				"Seconds to wait in the foreground (default 60, max 600). Still running then → it keeps running as a background task (never killed) and you are notified when it ends",
 		}),
 	),
 	description: Type.Optional(
@@ -39,7 +39,9 @@ export const bashParams = Type.Object({
 				pattern: Type.Optional(Type.String({ description: "Regex on live output" })),
 				port: Type.Optional(Type.Number({ description: "TCP port on localhost" })),
 				url: Type.Optional(Type.String({ description: "HTTP URL; any status < 500 counts" })),
-				timeout_ms: Type.Optional(Type.Number({ description: "Max wait (default 60000)" })),
+				timeout_ms: Type.Optional(
+					Type.Number({ description: "Max foreground wait in ms (default 15000; 0 skips foreground wait and notifies when ready)" }),
+				),
 			},
 			{ description: "Implies run_in_background: wait until the service is ready, then return" },
 		),
@@ -120,14 +122,14 @@ export function registerBash(rt: Runtime): void {
 		label: "bash",
 		description:
 			"Execute a bash command in the current working directory. Returns stdout and stderr (truncated to the last 2000 lines or 50KB). " +
-			"Commands still running after timeout (seconds, default 120, max 600) are not killed: they become background tasks, you get a task id and are notified once when they end. " +
+			"Commands still running after timeout (seconds, default 60, max 600) are not killed: they become background tasks, you get a task id and are notified once when they end. " +
 			"Use run_in_background for long jobs, ready for servers, tty/stdin for interactive programs.",
 		promptSnippet: "Run shell commands; long ones become background tasks with a completion notification",
 		promptGuidelines: [
-			"Long or unbounded commands (test suites, builds, servers): use bash with run_in_background=true, or let them pass their timeout and move to the background. You will get one <task-notification> when the task ends; do not poll or sleep while waiting.",
-			"Dev servers: bash with run_in_background=true and ready={port|url|pattern}; it returns once the server is ready.",
+			"Long or unbounded commands (anything expected to take >15-30s, such as test suites, builds, installs, or servers): use bash with run_in_background=true, or let them promote after their timeout.",
+			"Never poll task_output or run sleep while waiting for background tasks. When nothing else is left to do, tell the user briefly and end your turn — <task-notification> will automatically wake you when a task ends, stalls at a prompt, or becomes ready.",
+			"Dev servers: bash with run_in_background=true and ready={port|url|pattern}; it waits briefly in the foreground (default 15s, or timeout_ms: 0 for immediate return) and wakes you once ready if still starting.",
 			"Read task output with task_output; it never blocks, and peek: true or lines looks at a log without moving the read cursor or using up the completion notification. Drive interactive tasks (tty/stdin) with task_input; stop with task_stop; list with task_list.",
-			"Use task_wait (blocks until a task exits or matches until) only when nothing else is left to do; to hear about matching lines without blocking, use monitor.",
 			"For per-line event streams (tail -f, log watching) use the monitor tool, not bash.",
 		],
 		parameters: bashParams,
@@ -207,7 +209,7 @@ function withNotes(t: string, notes: string[]): string {
 function startedText(t: Task): string {
 	return (
 		`Started task ${t.rec.id} ("${t.rec.label}"): $ ${cmdLine(t.rec.requested, t.rec.executed)}\n` +
-		`Log: ${t.rec.logPath}\nYou will be notified when it ends; read output with task_output.`
+		`Log: ${t.rec.logPath}\nYou will be notified automatically when it ends; end your turn if nothing else is left to do, or read output with task_output.`
 	);
 }
 
@@ -239,12 +241,16 @@ async function waitForReady(
 	}
 	if (res.fired === "timeout") {
 		armLateReady(rt, task, ready);
+		const waited = ready.timeout_ms ?? DEFAULT_READY_TIMEOUT_MS;
+		const head =
+			waited <= 0
+				? `Task ${task.rec.id} is starting in the background.`
+				: `Task ${task.rec.id} is running but not ready after ${humanMs(waited)}.`;
 		return {
 			content: [
 				text(
 					withNotes(
-						`Task ${task.rec.id} is running but not ready after ${ready.timeout_ms ?? 60000}ms. ` +
-							`You will get a one-time ready signal if it becomes ready.\n${out ? `Output so far:\n${out}\n` : ""}Log: ${task.rec.logPath}`,
+						`${head} You will get a one-time ready notification when it becomes ready; end your turn if nothing else is left to do.\n${out ? `Output so far:\n${out}\n` : ""}Log: ${task.rec.logPath}`,
 						notes,
 					),
 				),
@@ -266,9 +272,9 @@ async function waitForReady(
 	};
 }
 
-/** After a ready timeout, keep watching and send one passive signal on success. */
+/** After a ready timeout (or timeout_ms=0), keep watching and send one ready signal using the task's notify policy. */
 function armLateReady(rt: Runtime, task: Task, ready: ReadySpec): void {
-	void task.waitReady({ ...ready, timeout_ms: 24 * 3600_000 }).then((r) => {
+	void task.waitReady({ ...ready, timeout_ms: 24 * 3600_000 }, undefined, { unref: true }).then((r) => {
 		if (r.fired === "exit" || r.fired === "timeout") return;
 		const s = (task.rec.signals ??= {});
 		if (s.ready) return;
@@ -277,7 +283,7 @@ function armLateReady(rt: Runtime, task: Task, ready: ReadySpec): void {
 		rt.manager.notifier.queue({
 			id: task.rec.id,
 			kind: "signal",
-			policy: "passive",
+			policy: task.rec.userStarted ? "silent" : task.rec.notify,
 			block: `<task-notification id="${task.rec.id}" signal="ready">\n${task.rec.label} is ready (${r.fired} matched).\n</task-notification>`,
 			summary: `${task.rec.id} ready`,
 			label: task.rec.label,
@@ -348,7 +354,7 @@ async function runForeground(
 					withNotes(
 						`Still running as task ${task.rec.id} ("${task.rec.label}"), backgrounded ${why}.\n` +
 							`${tail ? `Last 20 lines:\n${tail}\n` : ""}Full log: ${task.rec.logPath}\n` +
-							"You will be notified when it ends; read more with task_output.",
+							"You will be notified automatically when it ends; end your turn if nothing else is left to do, or read more with task_output.",
 						notes,
 					),
 				),

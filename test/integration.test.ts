@@ -13,10 +13,10 @@ const { dir, cleanup } = tmpDir();
 const agentDir = writeUserConfig({ dir, defaultTimeoutMs: 1000 });
 let env: ReturnType<typeof setup>;
 
-function setup(sessionId = "s-int") {
+function setup(sessionId = "s-int", mode: "print" | "tui" = "print") {
 	const f = fakePi();
 	realtasks(f.pi as never);
-	const c = fakeCtx(dir, sessionId, "print");
+	const c = fakeCtx(dir, sessionId, mode);
 	const call = async (name: string, params: Record<string, unknown>, id = `call-${Math.random()}`) => {
 		const tool = f.tools.get(name);
 		if (!tool) throw new Error(`no tool ${name}`);
@@ -150,7 +150,8 @@ describe("bash override", () => {
 	test("timeout is ignored with run_in_background; nothing kills on time", async () => {
 		const r = await env.call("bash", { command: "sleep 1.5; echo ok", run_in_background: true, timeout: 1, notify: "silent" });
 		const id = taskId(r);
-		const out = await env.call("task_wait", { id, timeout_ms: 5000 });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.json`), "utf8").includes('"status": "completed"'), 5000);
+		const out = await env.call("task_output", { id });
 		expect(text(out)).toContain("completed");
 		expect(text(out)).not.toContain("timed_out");
 	});
@@ -209,9 +210,11 @@ describe("task tools", () => {
 	test("exit-file wrapper records real exit code; cursors return only new output (flow 6)", async () => {
 		const r = await env.call("bash", { command: "echo one; sleep 0.4; echo two; exit 7", run_in_background: true });
 		const id = taskId(r);
-		const first = await env.call("task_wait", { id, timeout_ms: 3000, until: "one" });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.log`), "utf8").includes("one"), 3000);
+		const first = await env.call("task_output", { id });
 		expect(text(first)).toContain("one");
-		const second = await env.call("task_wait", { id, timeout_ms: 3000 });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.json`), "utf8").includes('"status": "failed"'), 3000);
+		const second = await env.call("task_output", { id });
 		expect(text(second)).toContain("two");
 		expect(text(second)).not.toContain("one\n");
 		expect(text(second)).toContain("failed exit=7");
@@ -230,7 +233,7 @@ describe("task tools", () => {
 		const inp = await env.call("task_input", { id, text: "ping\\n", wait_ms: 300 });
 		expect(text(inp)).toContain("ping");
 		await env.call("task_input", { id, eof: true, wait_ms: 300 });
-		await env.call("task_wait", { id, timeout_ms: 3000 });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.json`), "utf8").includes('"status": "completed"'), 3000);
 		const out = await env.call("task_output", { id, from: "start" });
 		expect(text(out)).toContain("ping");
 		expect(text(out)).toContain("completed exit=0");
@@ -279,52 +282,69 @@ describe("task tools", () => {
 		expect(JSON.parse(readFileSync(json, "utf8")).cursor).toBeGreaterThan(0);
 	});
 
-	test("task_wait on several tasks returns on the first exit (flow 9)", async () => {
-		const slow = taskId(await env.call("bash", { command: "echo slow-start; sleep 30", run_in_background: true, notify: "silent" }));
-		const fast = taskId(await env.call("bash", { command: "sleep 0.5; echo fast-done", run_in_background: true, notify: "silent" }));
-		const t0 = Date.now();
-		const out = await env.call("task_wait", { id: [slow, fast, fast], timeout_ms: 10_000 });
-		expect(Date.now() - t0).toBeLessThan(5000);
-		const body = text(out);
-		expect(body.startsWith(`woke on: ${fast} (exit)`)).toBe(true);
-		// One block per task, in the given order, duplicates merged.
-		expect(body.indexOf(`${slow} [shell] running`)).toBeGreaterThan(0);
-		expect(body.indexOf(`${fast} [shell] completed exit=0`)).toBeGreaterThan(body.indexOf(`${slow} [shell] running`));
-		expect(body.split(`label: `).length - 1).toBe(2);
-		expect(body).toContain("slow-start");
-		expect(body).toContain("fast-done");
-		expect(out.details).toMatchObject({ phase: "done", reason: "exit", id: fast, status: "completed", exitCode: 0 });
-		// task_wait consumed the output: a later read has nothing new.
-		expect(text(await env.call("task_output", { id: slow }))).toContain("output: (no new output)");
-		// A task that already ended makes the wait return at once.
-		const t1 = Date.now();
-		const again = await env.call("task_wait", { id: [slow, fast], timeout_ms: 10_000 });
-		expect(Date.now() - t1).toBeLessThan(1000);
-		expect(text(again).startsWith(`woke on: ${fast} (exit)`)).toBe(true);
-		await env.call("task_stop", { id: slow, grace_ms: 200 });
+	test("task_wait is not registered", () => {
+		expect(env.tools.has("task_wait")).toBe(false);
 	});
 
-	test("task_wait until match, timeout, and running tasks", async () => {
-		const a = taskId(await env.call("bash", { command: "sleep 30", run_in_background: true, notify: "silent" }));
-		const b = taskId(await env.call("bash", { command: "sleep 0.3; echo READY now; sleep 30", run_in_background: true, notify: "silent" }));
-		const out = await env.call("task_wait", { id: [a, b], timeout_ms: 10_000, until: "READY" });
-		expect(text(out).startsWith(`woke on: ${b} (match)`)).toBe(true);
-		expect(text(out)).toContain("READY now");
-		expect(out.details).toMatchObject({ reason: "match", id: b, status: "running" });
-		const t0 = Date.now();
-		const timed = await env.call("task_wait", { id: a, timeout_ms: 300 });
-		expect(Date.now() - t0).toBeLessThan(2000);
-		expect(text(timed)).toMatch(/^timed out after /);
-		expect(text(timed)).toContain(`${a} [shell] running`);
-		expect(timed.details).toMatchObject({ reason: "timeout", id: a });
-		// Esc (the tool's abort signal) ends the wait; nothing else does.
-		const ac = new AbortController();
-		setTimeout(() => ac.abort(), 200);
-		const tool = env.tools.get("task_wait");
-		const cancelled = (await tool?.execute("call-abort", { id: a, timeout_ms: 60_000 }, ac.signal, undefined, env.ctx)) as Res;
-		expect(text(cancelled)).toMatch(/^cancelled after /);
-		expect(cancelled.details).toMatchObject({ reason: "abort" });
-		await env.call("task_stop", { id: "all", grace_ms: 200 });
+	test("ready timeout (and timeout_ms=0) wakes the agent once ready (flow 9)", async () => {
+		const sub = setup("s-ready-wake", "tui");
+		await sub.emit("session_start", { type: "session_start", reason: "startup" }, sub.ctx);
+		try {
+			const t0 = Date.now();
+			const r = await sub.call("bash", {
+				command: "sleep 0.4; echo 'SERVER READY'; sleep 10",
+				ready: { pattern: "SERVER READY", timeout_ms: 0 },
+			});
+			expect(Date.now() - t0).toBeLessThan(1000);
+			expect(text(r)).toContain("starting in the background");
+			expect(text(r)).toContain("one-time ready notification");
+			const id = taskId(r);
+			await until(() => sub.sent.some((m) => m.content.includes(`id="${id}" signal="ready"`)), 5000);
+			const readyMsg = sub.sent.find((m) => m.content.includes(`id="${id}" signal="ready"`));
+			expect(readyMsg?.opts).toEqual({ triggerTurn: true });
+			await sub.call("task_stop", { id, grace_ms: 200 });
+		} finally {
+			await sub.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, sub.ctx);
+		}
+	});
+
+	test("stall detection wakes a wake task when output pauses at a prompt", async () => {
+		const d = tmpDir("realtasks-stall-");
+		const sent: Array<{ content: string; opts: unknown }> = [];
+		const m = new TaskManager(
+			testConfig(d.dir, { stallSeconds: 1 }),
+			{
+				send: (content, _details, opts) => sent.push({ content, opts }),
+				toast: () => {},
+				mode: () => "tui",
+				isBusy: () => false,
+			},
+			{ changed: () => {} },
+		);
+		try {
+			m.attach("s-stall");
+			const t = m.start({
+				kind: "shell",
+				requested: "prompt",
+				executed: "printf 'Password: '; sleep 10",
+				rewritten: false,
+				cwd: d.dir,
+				notify: "wake",
+				tty: false,
+				stdin: true,
+				keepAlive: false,
+				foreground: false,
+			});
+			await until(() => t.ring.recent().includes("Password:"), 4000);
+			m.checkStalls(Date.now() + 2000);
+			m.notifier.flush();
+			expect(sent.length).toBe(1);
+			expect(sent[0].content).toContain(`id="${t.rec.id}" signal="stall"`);
+			expect(sent[0].opts).toEqual({ triggerTurn: true });
+		} finally {
+			m.detach("quit");
+			d.cleanup();
+		}
 	});
 	test("task_input without stdin explains", async () => {
 		const r = await env.call("bash", { command: "sleep 3", run_in_background: true, notify: "silent" });
@@ -347,7 +367,7 @@ describe("task tools", () => {
 			notify: "silent",
 		});
 		const id = taskId(r);
-		await env.call("task_wait", { id, timeout_ms: 5000, until: "tick" });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.log`), "utf8").includes("tick"), 5000);
 		await env.call("task_stop", { id, grace_ms: 500 });
 		const log = join(dir, "s-int", `${id}.log`);
 		await new Promise((res) => setTimeout(res, 1000));
@@ -440,7 +460,8 @@ describe("monitor", () => {
 			max_events_per_min: 5,
 		});
 		const id = /Monitor (m[0-9a-z]{7})/.exec(text(r))?.[1] as string;
-		const out = await env.call("task_wait", { id, timeout_ms: 4000 });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.json`), "utf8").includes('"status": "stopped"'), 4000);
+		const out = await env.call("task_output", { id });
 		expect(text(out)).toContain("stopped");
 	});
 });
@@ -494,7 +515,8 @@ describe("reload re-adoption (flow 5)", () => {
 		const fresh = setup();
 		await fresh.emit("session_start", { type: "session_start", reason: "reload" }, fresh.ctx);
 		expect(handleTable().has(id)).toBe(false);
-		const out = await fresh.call("task_wait", { id, timeout_ms: 5000 });
+		await until(() => readFileSync(join(dir, "s-int", `${id}.json`), "utf8").includes('"status": "failed"'), 5000);
+		const out = await fresh.call("task_output", { id });
 		expect(text(out)).toContain("failed exit=1");
 		env = fresh;
 	});

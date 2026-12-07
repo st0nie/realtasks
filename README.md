@@ -2,7 +2,7 @@
 
 Background tasks for [Pi](https://pi.dev). You start a command, keep working, and get told once when it ends. It also drives interactive programs through stdin or a PTY.
 
-realtasks overrides `bash` and adds `task_output`, `task_wait`, `task_input`, `task_stop`, `task_list` and `monitor`. It works with command-rewriting hooks (such as rtk) and with goal plugins such as pi-codex-goal.
+realtasks overrides `bash` and adds `task_output`, `task_input`, `task_stop`, `task_list` and `monitor`. It works with command-rewriting hooks (such as rtk) and with goal plugins such as pi-codex-goal.
 
 The full design is in [docs/realtasks-architecture.md](docs/realtasks-architecture.md).
 
@@ -30,10 +30,10 @@ realtasks runs on Linux, macOS and Windows. On Windows, tasks run in the same ba
 
 ## How `bash` behaves
 
-- `timeout` works like Claude Code's: it is the foreground window in seconds (default 120, max 600), not a kill switch. A command that finishes within it returns exactly like the built-in `bash`, and no task is created.
+- `timeout` works like Claude Code's: it is the foreground window in seconds (default 60, max 600), not a kill switch. A command that finishes within it returns exactly like the built-in `bash`, and no task is created.
 - A command still running when `timeout` ends is not killed. It becomes a task, and the agent gets the id and the last 20 lines, then one `<task-notification>` when the task ends. Stop a task with `task_stop`.
-- `run_in_background: true` returns the id at once.
-- `ready: {port | url | pattern}` waits until a server is ready, then returns. It implies background.
+- `run_in_background: true` returns the id at once. When nothing else is left to do, the agent ends its turn so the user stays free to interact, and `<task-notification>` wakes the agent automatically on completion, late readiness, or prompt stall.
+- `ready: {port | url | pattern}` waits briefly (default 15s, or `timeout_ms: 0` to return immediately) for a server to become ready, then returns. It implies background; if still starting when `timeout_ms` passes, a one-shot ready signal wakes the agent once ready.
 - `tty: true` or `stdin: true` lets `task_input` write to the process.
 - `notify` sets the delivery policy. `wake` (the default) starts a turn, `passive` waits for the next turn, `silent` only shows a toast.
 - `keep_alive: true` keeps the task running after Pi exits. It is re-adopted when the session resumes.
@@ -46,7 +46,6 @@ Output goes to `~/.pi/agent/tasks/<session>/<id>.log`. Logs rotate at 50 MB and 
 | Tool | Purpose |
 | --- | --- |
 | `task_output` | New output since the last read. Never blocks. `grep` filters lines; `from: "start"` rereads from the beginning. `peek: true` looks without moving the cursor or using up the completion notification; `lines: "120-260"` reads numbered log lines (also a peek) |
-| `task_wait` | Blocks until a task exits, its output matches `until`, or `timeout_ms` passes, then returns the new output. Takes an array of ids and returns when any of them is done. Use it only when there is nothing else to do; the completion notification already says when a task ends |
 | `task_input` | Send `text` (C escapes such as `\r` and `\x03`) or `keys` (`ctrl-c`, `enter`, `up`), or `eof` |
 | `task_stop` | SIGTERM the process group, then SIGKILL after `grace_ms` (Windows: force-kills all of the task's processes at once). Accepts an id or `all` |
 | `task_list` | Ids, status, age, label, unread outcomes |
@@ -94,7 +93,7 @@ The easiest way to change it is `/tasks settings`. Pick a row and press `enter`:
 
 ```json
 {
-  "defaultTimeoutMs": 120000,
+  "defaultTimeoutMs": 60000,
   "maxTimeoutMs": 600000,
   "maxRunning": 16,
   "maxLogBytes": 52428800,

@@ -10,6 +10,7 @@ import type { ReadySpec, TaskRecord, TaskStatus } from "./types.ts";
 
 export const TAIL_POLL_MS = 250;
 export const LIVENESS_POLL_MS = 1000;
+export const DEFAULT_READY_TIMEOUT_MS = 15_000;
 
 export interface ExitInfo {
 	status: TaskStatus;
@@ -35,7 +36,7 @@ export class Task {
 	ring = new OutputRing();
 	/** Bytes of the log consumed by the tailer (absolute offset in the current file). */
 	tailOffset = 0;
-	/** Agent's read cursor (task_output, task_wait). */
+	/** Agent's read cursor (task_output). */
 	agentCursor = 0;
 	/** Bytes removed from the log head by rotation; offsets are file-relative. */
 	rotatedBytes = 0;
@@ -300,12 +301,22 @@ export class Task {
 	}
 
 	/** Wait until a readiness condition fires, the task exits, or the timeout passes. */
-	waitReady(spec: ReadySpec, signal?: AbortSignal): Promise<ReadyResult> {
-		const timeoutMs = spec.timeout_ms ?? 60_000;
+	waitReady(spec: ReadySpec, signal?: AbortSignal, opts?: { unref?: boolean }): Promise<ReadyResult> {
+		const timeoutMs = spec.timeout_ms ?? DEFAULT_READY_TIMEOUT_MS;
 		const re = spec.pattern ? userRegex(spec.pattern, "m") : undefined;
+		if (timeoutMs <= 0) {
+			if (re && re.test(stripAnsi(this.ring.recent()))) return Promise.resolve({ fired: "pattern" });
+			if (!this.running) return Promise.resolve({ fired: "exit" });
+			return Promise.resolve({ fired: "timeout" });
+		}
 		return new Promise((resolve) => {
 			let done = false;
 			const timers: Array<ReturnType<typeof setTimeout>> = [];
+			const schedule = (fn: () => void, ms: number) => {
+				const t = setTimeout(fn, ms);
+				if (opts?.unref) t.unref();
+				timers.push(t);
+			};
 			const finish = (fired: ReadyResult["fired"]) => {
 				if (done) return;
 				done = true;
@@ -335,7 +346,7 @@ export class Task {
 					if (done) return;
 					void probePort(port).then((ok) => {
 						if (ok) finish("port");
-						else if (!done) timers.push(setTimeout(probe, 250));
+						else if (!done) schedule(probe, 250);
 					});
 				};
 				probe();
@@ -346,12 +357,12 @@ export class Task {
 					if (done) return;
 					void probeUrl(url).then((ok) => {
 						if (ok) finish("url");
-						else if (!done) timers.push(setTimeout(probe, 250));
+						else if (!done) schedule(probe, 250);
 					});
 				};
 				probe();
 			}
-			timers.push(setTimeout(() => finish("timeout"), timeoutMs));
+			schedule(() => finish("timeout"), timeoutMs);
 		});
 	}
 }

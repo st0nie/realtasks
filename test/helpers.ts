@@ -84,6 +84,7 @@ export function fakeCtx(cwd: string, sessionId = "sess1", mode: "tui" | "print" 
 			notify: (msg: string, level: string) => notes.push({ msg, level }),
 			setWidget: () => {},
 			setStatus: () => {},
+			onTerminalInput: () => () => {},
 			confirm: async () => true,
 			theme: { fg: (_c: string, s: string) => s, bold: (s: string) => s },
 		},

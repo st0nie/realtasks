@@ -54,7 +54,7 @@ describe("text", () => {
 describe("config", () => {
 	test("defaults", () => {
 		const c = resolveConfig(undefined);
-		expect(c.defaultTimeoutMs).toBe(120_000);
+		expect(c.defaultTimeoutMs).toBe(60_000);
 		expect(c.maxTimeoutMs).toBe(600_000);
 		expect(c.maxRunning).toBe(16);
 		expect(c.defaultNotify).toBe("wake");

@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 export type NotifyPolicy = "wake" | "passive" | "silent";
 
 export interface TasksConfig {
-	/** Foreground window for `bash` without `timeout` (Claude Code's BASH_DEFAULT_TIMEOUT_MS). */
+	/** Foreground window for `bash` without `timeout`. */
 	defaultTimeoutMs: number;
 	/** Upper clamp for `timeout` (Claude Code's BASH_MAX_TIMEOUT_MS). */
 	maxTimeoutMs: number;
@@ -28,7 +28,7 @@ export function agentDir(): string {
 }
 
 export const DEFAULTS: TasksConfig = {
-	defaultTimeoutMs: 120_000,
+	defaultTimeoutMs: 60_000,
 	maxTimeoutMs: 600_000,
 	maxRunning: 16,
 	maxLogBytes: 50 * 1024 * 1024,

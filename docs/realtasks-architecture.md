@@ -60,21 +60,21 @@ Six tools. `bash` keeps the built-in name and its `command`/`timeout` params so 
 | Param | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `command` | string | required | Unchanged from built-in |
-| `timeout` | seconds | 120 | Foreground window, as in Claude Code: still running at the end → promoted to a background task, never killed. Clamped to 1 s–`maxTimeoutMs` (600 s). Ignored with `run_in_background`. There is no hard-kill parameter; stop a task with `task_stop` |
+| `timeout` | seconds | 60 | Foreground window, as in Claude Code: still running at the end → promoted to a background task, never killed. Clamped to 1 s–`maxTimeoutMs` (600 s). Ignored with `run_in_background`. There is no hard-kill parameter; stop a task with `task_stop` |
 | `description` | string | derived | 3–8 word label for UI and notifications (Claude Code's `description`) |
 | `run_in_background` | bool | false | Return a task id immediately |
-| `ready` | `{pattern?, port?, url?, timeout_ms?}` | none | Implies `run_in_background`. Blocks until ready, exit, or `timeout_ms` (default 60000); then returns the task id. If it timed out waiting, a later match sends the one-shot `ready` signal |
+| `ready` | `{pattern?, port?, url?, timeout_ms?}` | none | Implies `run_in_background`. Blocks until ready, exit, or `timeout_ms` (default 15000; `0` skips foreground waiting); then returns the task id. If it timed out waiting, a later match sends the one-shot `ready` signal using the task's `notify` policy (default `wake`) |
 | `tty` | bool | false | Allocate a PTY (needs optional node-pty) |
 | `stdin` | bool | false | Keep a stdin pipe open so `task_input` can write to it (implied by `tty`) |
 | `notify` | `wake` / `passive` / `silent` | `wake` | Completion delivery policy (see Notifications) |
 | `keep_alive` | bool | false | Survive Pi exit; re-adopted next session |
 | `rewrite` | `auto` / `off` | `auto` | `off` runs the command as the model wrote it, undoing any hook rewrite (see Command-rewriting hooks) |
 
-Result when the command finishes in the window: identical to built-in `bash` (same truncation, same `details` shape, same `structuredContent`). No task is created: its record, log and exit file are deleted, and the full output (when truncated) is copied to a temp file like the built-in. When promoted: `Still running as task b7f3k9a2 ("npm test"). Last 20 lines: … Full log: <path>. You will be notified when it ends; read more with task_output.`
+Result when the command finishes in the window: identical to built-in `bash` (same truncation, same `details` shape, same `structuredContent`). No task is created: its record, log and exit file are deleted, and the full output (when truncated) is copied to a temp file like the built-in. When promoted: `Still running as task b7f3k9a2 ("npm test"). Last 20 lines: … Full log: <path>. You will be notified automatically when it ends; end your turn if nothing else is left to do, or read more with task_output.`
 
 ### task\_output
 
-Read a task's output and status. Never blocks: it reads what the log holds now and returns. Waiting lives in `task_wait`, so a read can never stall the turn.
+Read a task's output and status. Never blocks: it reads what the log holds now and returns. There is deliberately no blocking wait tool (`task_wait`), because blocking inside a tool call freezes user interaction until the wait ends or the user hits Esc. Instead, when nothing else is left to do, the agent ends its turn and `<task-notification>` wakes it automatically (with a goal plugin, `update_goal` `waiting` ends the turn until it arrives; in print/JSON mode, `agent_before_settle` holds the run alive for `wake` tasks).
 
 | Param | Default | Notes |
 | --- | --- | --- |
@@ -87,20 +87,7 @@ Read a task's output and status. Never blocks: it reads what the log holds now a
 
 Returns status, exit code or signal, duration, output, cursor, log path. A plain read advances the cursor to the end of the log and, for a terminal task, marks it notified; a `peek` (or `lines`) read does neither.
 
-### task\_wait
-
-Block until a task exits, its output matches `until`, or `timeout_ms` passes. Replaces polling and sleep loops, but is the last resort: the completion notification already reports when a task ends (with a goal plugin, `update_goal` `waiting` ends the turn until it arrives), and `monitor` reports matching lines without blocking. Use it when the agent has nothing else to do until a task finishes.
-
-| Param | Default | Notes |
-| --- | --- | --- |
-| `id` | required | One id (or unique prefix), or an array of them; duplicates are merged |
-| `timeout_ms` | required | No upper limit (a long-running agent loop can wait hours instead of re-polling every few minutes); `0` returns at once |
-| `until` | none | Regex; a match in a task's output after its cursor ends the wait |
-| `tail_lines` | 200 | Cap on output lines returned per task (max 2000) |
-
-With several ids it returns as soon as any of them exits or matches, and immediately if one has already ended. Esc ends the wait; user steering does not. The result starts with a `woke on: <id> (exit|match)` line when the wait ended on a task, or `timed out after <duration>` / `cancelled`, followed by one block per task in the given order, each in the plain `task_output` format: the read consumes the new output (cursor advances) and a terminal task is marked notified.
-
-The two tool descriptions and the `bash` prompt guideline tell the model the same: `task_output` never blocks, `peek`/`lines` look at a log with no side effects, and `task_wait` is the last resort rather than the default way to follow a task.
+The `task_output` description and the `bash` prompt guidelines tell the model the same: `task_output` never blocks, `peek`/`lines` look at a log with no side effects, and when nothing else is left to do while background tasks run, the model should briefly tell the user and end its turn rather than polling or sleeping.
 
 ### task\_input
 
@@ -122,7 +109,7 @@ Streaming watch: each stdout line that matches `filter` becomes an event deliver
 
 Every task ends with exactly one `<task-notification>`, unless the agent already learned the outcome. This is the core of the Claude Code feel and the main thing pi-process lacks.
 
-**Exactly-once latch.** Each task has `notified: boolean`. It flips to true when the notification is sent, or when `task_output` (without `peek` or `lines`), `task_wait`, `task_stop` or a promoted `bash` result reveals the terminal state. A pending notification whose task flips first is dropped. A `peek` never flips it, so looking at a finished task's log still leaves its notification to arrive.
+**Exactly-once latch.** Each task has `notified: boolean`. It flips to true when the notification is sent, or when `task_output` (without `peek` or `lines`), `task_stop` or a promoted `bash` result reveals the terminal state. A pending notification whose task flips first is dropped. A `peek` never flips it, so looking at a finished task's log still leaves its notification to arrive.
 
 **Message shape** (custom message, `customType: "task-notification"`, rendered compactly in the TUI):
 
@@ -149,7 +136,7 @@ A left click anywhere on the card, padding included, toggles just that card betw
 | About to settle (`agent_before_settle`) | Appends one combined `custom_message` and returns `continue: true` if a wake notification is queued | Nothing | Nothing |
 | Print / JSON mode | Held at `turn_end` / `agent_before_settle` until running `wake` tasks finish, capped by `printModeMaxWaitMs` | Dropped | Dropped |
 
-**Coalescing.** While the agent is busy, all `wake` notifications are held until the turn boundary (`turn_end` or `agent_before_settle`) so every task that finished during the turn goes out together in a single message (bypassing Pi's `one-at-a-time` steering queue, and dropping any task the turn already read via `task_output` / `task_wait`). While idle, terminal events coalesce over a 300 ms window (extended to 1.2 s while sibling `wake` shell tasks are still running, and shortened back to 300 ms as soon as the last running `wake` task exits). Monitor events are batched per monitor every 2 s.
+**Coalescing.** While the agent is busy, all `wake` notifications are held until the turn boundary (`turn_end` or `agent_before_settle`) so every task that finished during the turn goes out together in a single message (bypassing Pi's `one-at-a-time` steering queue, and dropping any task the turn already read via `task_output`). While idle, terminal events coalesce over a 300 ms window (extended to 1.2 s while sibling `wake` shell tasks are still running, and shortened back to 300 ms as soon as the last running `wake` task exits). Monitor events are batched per monitor every 2 s.
 
 **Goal-plugin compatibility** (pi-codex-goal and similar continuation drivers):
 
@@ -158,11 +145,11 @@ A left click anywhere on the card, padding included, toggles just that card betw
 - realtasks registers no `input` handler: typed messages (and goal continuations) always take Pi's normal queue untouched.
 - Tool names stay distinct (`bash`, `task_*`, `monitor`); realtasks registers no `goal` or `*_goal` tools and no `/goal` command.
 
-**Other one-shot signals** (each at most once per task, all `passive`):
+**Other one-shot signals** (each at most once per task):
 
-- Stall: no output for 45 s, not a PTY, not rewritten, and the last line looks like a prompt (`?`, `(y/n)`, `Password:`, `>`). Suggests `task_input` or `task_stop`.
-- Ready: when `ready` matches after the `bash` call already returned (only if it timed out waiting).
-- Log cap reached: output past `maxLogBytes` is dropped from the log head and the agent is told once.
+- Stall (inherits the task's `notify` policy, or `silent` for `/bg` user tasks): no output for 45 s, not a PTY, not rewritten, and the last line looks like a prompt (`?`, `(y/n)`, `Password:`, `>`). Suggests `task_input` or `task_stop` and wakes the agent for `wake` tasks so stalled jobs do not hang indefinitely while the agent is idle.
+- Ready (inherits the task's `notify` policy, or `silent` for `/bg` user tasks): when `ready` matches after the `bash` call already returned (only if `ready.timeout_ms` ran out or was `0`), waking the agent for `wake` tasks.
+- Log cap reached (`passive`): output past `maxLogBytes` is dropped from the log head and the agent is told once.
 
 ## Output and logs
 
@@ -171,7 +158,7 @@ Full output always goes to disk; the model only ever sees bounded slices.
 - **Location**: `~/.pi/agent/tasks/<sessionId>/<taskId>.log` (respects `PI_CODING_AGENT_DIR`), not `/tmp`, so logs survive reboots and are found again on resume. A sibling `<taskId>.json` holds the task record; `<taskId>.exit` holds the exit code (see Process management).
 - **Capture**: stdout and stderr are both written to the log fd by the child directly (no Node pipe in the hot path for pipe mode). PTY mode reads from the PTY and appends. Stdout and stderr are interleaved in pipe mode; monitors keep stderr in a separate `.err` file so it never counts as an event.
 - **In-memory buffer**: a head + tail ring per task (first 4 KB, last 64 KB) for previews, the dock and notifications without touching disk.
-- **Cursors**: `task_output` and `task_wait` keep a byte offset per task for the agent, so repeated reads return only new output. `peek` and `lines` reads leave it where it is. The UI has its own cursor and never moves the agent's.
+- **Cursors**: `task_output` keeps a byte offset per task for the agent, so repeated reads return only new output. `peek` and `lines` reads leave it where it is. The UI has its own cursor and never moves the agent's.
 - **Model-facing text**: ANSI and control sequences stripped, carriage-return progress bars collapsed to their final state, then truncated with Pi's own `truncateHead`/`truncateTail` helpers (same limits as built-in `bash`) and a footer pointing at the full log.
 - **Caps**: `maxLogBytes` per task (default 50 MB). Past it, the log is rotated to keep the last half and the agent is told once; the task is never killed for being chatty, except monitors that exceed their event rate.
 - **Retention**: terminal tasks stay listed for the session; logs older than `logRetentionDays` (default 7) are swept on `session_start`, in the background.
@@ -234,7 +221,7 @@ Extensions such as rtk ([hooks/pi/rtk.ts](https://raw.githubusercontent.com/rtk-
 1. The override is registered under the exact name `bash`, so `tool_call` hooks keyed on `bash` fire. Never rename it to `exec_command` (pi-unified-exec's choice, which silently disables such hooks).
 2. The command is read from `params.command` inside `execute()`, after all `tool_call` handlers ran. Never cache it from an earlier event.
 3. `command` stays a plain string param; extra params (`run_in_background`, `ready`, `tty`, `rewrite`, …) live alongside it and are untouched by hooks.
-4. `task_output`, `task_wait`, `task_input`, `task_stop`, `task_list` and `monitor` have other tool names, so `bash` hooks never rewrite them. `monitor` is the right tool for `tail -f`-style streams for that reason.
+4. `task_output`, `task_input`, `task_stop`, `task_list` and `monitor` have other tool names, so `bash` hooks never rewrite them. `monitor` is the right tool for `tail -f`-style streams for that reason.
 5. Logs, notifications and the dock show the command that actually ran. Pi's transcript renders the original call, so the task record stores both `requested` and `executed` and the UI shows `git status → rtk git status` when they differ.
 
 ### Where a rewrite hurts, and the fix
@@ -262,7 +249,7 @@ Command wrappers and output filters often condense or buffer output until the wr
 The user sees what is running at a glance and can take over any task without asking the agent.
 
 - **Foreground `bash` rendering**: live tail via `onUpdate` (last 8 lines, emitted only when output changes) and Pi's own 1 s `Elapsed` timer. After 2 s a dim hint line appears inside that `bash` row only while it is running: `ctrl+b to background · auto in 1m48s` (the countdown to the `timeout` window end, computed in `renderResult` on each 1 s redraw). The key is shown only if the background shortcut was actually registered (not `off`, no clash, TUI); otherwise the line is just `backgrounds in 1m48s`. The hint is rendered only for partial tool results, so it disappears with the final result; realtasks sets no editor widget for it. Shows `requested → executed` when a hook rewrote the command.
-- **Task tool rendering** (`renderCall`/`renderResult` on `task_output`, `task_wait`, `task_input`, `task_stop`, `monitor`): calls name the task by label, never by bare id, and show durations in human units, never raw milliseconds. Examples: `task_output npm test (b7f3k9a2) · peek`, `task_output npm test (b7f3k9a2) · lines 120-260 · grep /error/`, `task_wait npm test (b7f3k9a2) · up to 10m · until /ready/`, `task_input python REPL (bdw9czz1) · "print(2+2)⏎"`, `task_stop dev server (bgkrw0t2)`, `task_stop all running tasks`. A `task_wait` on several tasks names each of them, separated by commas. An unknown id falls back to the id alone. A collapsed `task_output` result is one status row (`· npm test running`); expanded, it shows the output. While `task_wait` waits, its row shows a live line (the renderer redraws it every 120 ms with its own timer, the same frame rate as the dock, and computes the elapsed time from the wait's start timestamp; output updates arrive through `onUpdate` at most once a second), `✱ waiting for npm test · 1m12s of 10m │ test 31 ok`, with the spinner, the task labels, the elapsed wait, the cap, and the latest output line of the first task still running (sent through `onUpdate`, so it is visible but costs no model tokens). When it returns, the row shows why, naming the task the wait ended on: `✓ npm test completed exit 0 · waited 1m14s`, `✓ dev server output matched · waited 3s`, `still running · waited 10m (timeout)`, or `wait cancelled · 4s`.
+- **Task tool rendering** (`renderCall`/`renderResult` on `task_output`, `task_input`, `task_stop`, `monitor`): calls name the task by label, never by bare id, and show durations in human units, never raw milliseconds. Examples: `task_output npm test (b7f3k9a2) · peek`, `task_output npm test (b7f3k9a2) · lines 120-260 · grep /error/`, `task_input python REPL (bdw9czz1) · "print(2+2)⏎"`, `task_stop dev server (bgkrw0t2)`, `task_stop all running tasks`. An unknown id falls back to the id alone. A collapsed `task_output` result is one status row (`· npm test running`); expanded, it shows the output.
 - **Dock** (`ctx.ui.setWidget`, above the editor), drawn as a tree in the style of rpiv-todo and Claude Code's background tasks:
 
   ```text
@@ -358,7 +345,7 @@ All keys live in `<agentDir>/realtasks/config.json` (default `~/.pi/agent/realta
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `defaultTimeoutMs` | 120000 | Foreground window when `bash` gets no `timeout` (Claude Code's `BASH_DEFAULT_TIMEOUT_MS`) |
+| `defaultTimeoutMs` | 60000 | Foreground window when `bash` gets no `timeout` |
 | `maxTimeoutMs` | 600000 | Upper clamp for `timeout` and `defaultTimeoutMs` (Claude Code's `BASH_MAX_TIMEOUT_MS`) |
 | `maxRunning` | 16 | Concurrent running tasks |
 | `maxLogBytes` | 52428800 | Per-task log cap before rotation (50 MB) |
@@ -375,7 +362,7 @@ All keys live in `<agentDir>/realtasks/config.json` (default `~/.pi/agent/realta
 
 Ship the Claude Code core first; Codex-style interaction and durability follow once the core is stable.
 
-1. **v0.1 Core**: `bash` override with timeout promotion and `run_in_background`, `task_output`, `task_wait`, `task_stop`, `task_list`, exactly-once notifications, disk logs, dock, `ctrl+b`, hook contracts 1–5 with original-command recovery.
+1. **v0.1 Core**: `bash` override with timeout promotion and `run_in_background`, `task_output`, `task_stop`, `task_list`, exactly-once notifications, disk logs, dock, `ctrl+b`, hook contracts 1–5 with original-command recovery.
 2. **v0.2 Interaction**: `task_input`, `tty` via optional `@lydell/node-pty`, `ready`, stall detection, `/tasks` overlay.
 3. **v0.3 Durability**: re-adoption across `/reload`, `keep_alive`, print-mode settle handling, log retention.
 4. **v0.4 Streams**: `monitor` (command and file sources), event batching and flood stop.
@@ -396,13 +383,14 @@ Each flow is an agent-driven prompt run twice: with `rtk init --agent pi` instal
 | 6 | Agent reads a finished task with `task_output` before the notification flushes | No notification is sent for that task |
 | 7 | Monitor `grep --line-buffered ERROR` on a log that gets 3 errors | Three events, batched, monitor not rewritten by rtk |
 | 8 | Agent peeks at a finished task's log (`peek` or `lines`) before the notification flushes | The notification still arrives; a later plain `task_output` still returns that output as new |
-| 9 | Two background tasks, agent waits on both with one `task_wait` | Returns when the first one ends, with a block per task; no wait per task |
+| 9 | Slow `ready` server times out its short foreground wait or a background task stalls at a prompt | Agent ends its turn without blocking; late `ready` or `stall` signal wakes the agent automatically |
 
 ## Decisions
 
 Resolved from the original open questions:
 
-- `bash` `timeout` follows Claude Code: default 120 s, max 600 s, and it backgrounds instead of killing. The separate `yield_ms` param and `yieldMs` config were dropped.
+- `bash` `timeout` follows Claude Code's background-on-timeout model: default 60 s, max 600 s, and it backgrounds instead of killing. The separate `yield_ms` param and `yieldMs` config were dropped.
+- No `task_wait` tool: blocking inside a tool call stalls user interaction and tempts the model away from reactive push notifications. Ending the turn lets the user keep chatting while `<task-notification>` wakes the agent on completion, late readiness, or prompt stall.
 - Name: `realtasks` (npm package and extension name). It replaces `pi-patty-bg-tasks`; both override `bash`, so only one may be installed.
 - Session switch stops pipe-mode tasks (TUI asks first); `keep_alive` tasks keep running.
 - `monitor` ships (v0.4 scope is in).

@@ -42,7 +42,7 @@ describe("setting values", () => {
 	test("summary lists every row and the log directory", () => {
 		const s = settingsSummary(DEFAULTS, "/x/config.json");
 		expect(s).toContain("realtasks settings (/x/config.json)");
-		expect(s).toContain("Foreground window: 2m");
+		expect(s).toContain("Foreground window: 1m");
 		expect(s).toContain("Log size limit: 50 MB");
 		expect(s).toContain("Log retention: 7 days");
 		expect(s).toContain("Background shortcut: ctrl+b");
@@ -77,7 +77,7 @@ describe("config file writes", () => {
 	test("pruneDefaults keeps changed and unknown keys only", () => {
 		expect(
 			pruneDefaults({
-				defaultTimeoutMs: 120_000,
+				defaultTimeoutMs: 60_000,
 				maxRunning: 4,
 				passthroughFor: ["tty", "ready"],
 				shortcuts: { background: "ctrl+b", manager: "f6" },
@@ -178,18 +178,18 @@ describe("/tasks settings panel", () => {
 	test("a preset from the submenu is saved; the default is marked", () => {
 		const p = open();
 		p.press(KEY.enter);
-		expect(p.text()).toContain("2m (default)");
-		// Presets: 30s 1m 2m 5m 10m; the current value (2m) is selected.
+		expect(p.text()).toContain("1m (default)");
+		// Presets: 30s 1m 2m 5m 10m; the current value (1m) is selected.
 		p.press(KEY.down, KEY.enter);
-		expect(p.file()).toEqual({ defaultTimeoutMs: 300_000 });
-		expect(p.rt.cfg.defaultTimeoutMs).toBe(300_000);
-		expect(p.text()).toMatch(/Foreground window\s+5m/);
+		expect(p.file()).toEqual({ defaultTimeoutMs: 120_000 });
+		expect(p.rt.cfg.defaultTimeoutMs).toBe(120_000);
+		expect(p.text()).toMatch(/Foreground window\s+2m/);
 	});
 
 	test("a custom value is parsed, checked against the other window, then saved", () => {
 		const p = open({ maxTimeoutMs: 300_000 });
-		// Presets: 30s 1m 2m 5m 10m, then Custom…; the current value (2m) is selected.
-		p.press(KEY.enter, KEY.down, KEY.down, KEY.down);
+		// Presets: 30s 1m 2m 5m 10m, then Custom…; the current value (1m) is selected.
+		p.press(KEY.enter, KEY.down, KEY.down, KEY.down, KEY.down);
 		expect(p.text()).toContain("→ Custom…");
 		p.press(KEY.enter, KEY.ctrlU);
 		p.type("20m");

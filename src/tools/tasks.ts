@@ -1,4 +1,4 @@
-// task_output, task_wait, task_input, task_stop, task_list.
+// task_output, task_input, task_stop, task_list.
 
 import { Type } from "typebox";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -6,11 +6,10 @@ import { Text } from "@earendil-works/pi-tui";
 import { fileSize, formatForModel, formatLineRange, type LineRange, parseLineRange, readRange } from "../output.ts";
 import type { Runtime } from "../runtime.ts";
 import type { Task } from "../task.ts";
-import { cleanOutput, decodeEscapes, encodeKeys, formatDuration, lastLines, lastNonEmptyLine, userRegex } from "../text.ts";
-import { FRAME_MS } from "../ui.ts";
-import { callLine, humanMs, inputPreview, type ReadDetails, statusRow, taskName, waitLine, type WaitDetails } from "./render.ts";
+import { cleanOutput, decodeEscapes, encodeKeys, formatDuration, lastLines, userRegex } from "../text.ts";
+import { callLine, inputPreview, type ReadDetails, statusRow, taskName } from "./render.ts";
 
-/** task_input collects output for at most this long; task_wait waits have no cap. */
+/** task_input collects output for at most this long. */
 const MAX_INPUT_WAIT_MS = 600_000;
 
 type R = AgentToolResult<Record<string, unknown> | undefined>;
@@ -38,33 +37,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 		}
 		signal?.addEventListener("abort", done, { once: true });
 	});
-}
-
-/**
- * Wait until any task exits, `until` matches one's output after the agent's
- * cursor, or the deadline. Calls `tick` about once a second (and on new output)
- * so the UI can show progress. `on` is the task the wait ended on.
- */
-async function waitFor(
-	tasks: Task[],
-	ms: number,
-	until: RegExp | undefined,
-	signal: AbortSignal | undefined,
-	tick: (waitedMs: number) => void,
-): Promise<{ reason: NonNullable<WaitDetails["reason"]>; on?: Task }> {
-	const started = Date.now();
-	const deadline = started + Math.max(0, ms);
-	while (tasks.every((t) => t.running) && Date.now() < deadline) {
-		if (signal?.aborted) return { reason: "abort" };
-		for (const t of tasks) {
-			t.poll();
-			if (until?.test(cleanOutput(readRange(t.rec.logPath, t.agentCursor)))) return { reason: "match", on: t };
-		}
-		tick(Date.now() - started);
-		await Promise.race([...tasks.map((t) => t.waitOutput()), sleep(Math.min(1000, deadline - Date.now()), signal)]);
-	}
-	const ended = tasks.find((t) => !t.running);
-	return ended ? { reason: "exit", on: ended } : { reason: "timeout" };
 }
 
 export function registerTaskTools(rt: Runtime): void {
@@ -118,7 +90,7 @@ export function registerTaskTools(rt: Runtime): void {
 		description:
 			"Read a background task's output and status. Never blocks. Repeated calls return only output since the last read. " +
 			"peek: true only looks: the read cursor stays and the completion notification still arrives. " +
-			"lines reads numbered lines of the whole log (also a peek). To block until a task ends, use task_wait.",
+			"lines reads numbered lines of the whole log (also a peek). Do not poll in a loop; when nothing else is left to do, end your turn and <task-notification> will wake you automatically.",
 		promptSnippet: "Read a background task's output and status; never blocks (peek/lines look without side effects)",
 		parameters: Type.Object({
 			id: Type.String({ description: "Task id (or unique prefix)" }),
@@ -160,91 +132,6 @@ export function registerTaskTools(rt: Runtime): void {
 			const r = t.rec;
 			const details: ReadDetails = { label: r.label, id: r.id, status: r.status, exitCode: r.exitCode, cursor: t.agentCursor };
 			return { content: [{ type: "text", text: out }], details };
-		},
-	});
-
-	rt.pi.registerTool({
-		name: "task_wait",
-		label: "task_wait",
-		description:
-			"Block until a background task exits, its output matches `until`, or timeout_ms passes; then return its status and new output (like task_output). " +
-			"With several ids, returns as soon as any of them is done. Last resort: only when nothing else is left to do. " +
-			"The completion notification already tells you when a task ends, and monitor reports matching lines without blocking.",
-		promptSnippet: "Block until a task exits or its output matches; only when nothing else is left to do",
-		parameters: Type.Object({
-			id: Type.Union([Type.String(), Type.Array(Type.String(), { minItems: 1 })], {
-				description: "Task id (or unique prefix), or an array of ids (returns when any is done)",
-			}),
-			timeout_ms: Type.Number({ description: "Max wait in ms, no upper limit (e.g. 3600000 = 1h); returns early on exit, match, or Esc" }),
-			until: Type.Optional(Type.String({ description: "Regex; a match in a task's new output ends the wait" })),
-			tail_lines: Type.Optional(Type.Number({ description: "Max output lines returned per task (default 200)" })),
-		}),
-		renderCall(args, th) {
-			const ids: unknown[] = Array.isArray(args.id) ? args.id : [args.id];
-			const cap = typeof args.timeout_ms === "number" ? `up to ${humanMs(Math.max(0, args.timeout_ms))}` : undefined;
-			const until = typeof args.until === "string" ? `until /${args.until}/` : undefined;
-			const names = ids.map((id) => taskName(rt, id)).join(", ");
-			return callLine(th, "task_wait", names, [cap, until].filter(Boolean).join(" · ") || undefined);
-		},
-		renderResult(result, opts, th, context) {
-			const d = result.details as WaitDetails | undefined;
-			// Own redraw timer while waiting: onUpdate only fires about once a second,
-			// so the spinner and clock would stutter at 1 fps without it.
-			const state = context.state as { frameTimer?: ReturnType<typeof setInterval> };
-			const waiting = d?.phase === "waiting" && opts.isPartial;
-			if (waiting && !state.frameTimer) {
-				state.frameTimer = setInterval(() => context.invalidate(), FRAME_MS);
-				state.frameTimer.unref();
-			} else if (!waiting && state.frameTimer) {
-				clearInterval(state.frameTimer);
-				state.frameTimer = undefined;
-			}
-			if (d && (d.phase === "waiting" || !opts.expanded)) return new Text(waitLine(d, th), 0, 0);
-			const body = result.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-			return new Text(th.fg("toolOutput", opts.expanded ? body : lastLines(body, 6)), 0, 0);
-		},
-		async execute(_id, p, signal, onUpdate, ctx) {
-			rt.ctx = ctx;
-			const tasks = [...new Set((Array.isArray(p.id) ? p.id : [p.id]).map((id) => m.resolve(id)))];
-			if (tasks.length === 0) throw new Error("task_wait needs at least one task id");
-			const capMs = Math.max(0, p.timeout_ms);
-			const waitStart = Date.now();
-			const labels = tasks.map((t) => t.rec.label).join(", ");
-			const ids = tasks.map((t) => t.rec.id).join(", ");
-			const { reason, on } = await waitFor(tasks, capMs, p.until ? userRegex(p.until) : undefined, signal, (waitedMs) => {
-				const live = tasks.find((t) => t.running) ?? tasks[0];
-				onUpdate?.({
-					content: [{ type: "text", text: "" }],
-					details: {
-						phase: "waiting",
-						label: labels,
-						id: ids,
-						capMs,
-						waitedMs,
-						startedAt: waitStart,
-						last: lastNonEmptyLine(cleanOutput(live.ring.recent().slice(-2048))),
-					} satisfies WaitDetails,
-				});
-			});
-			const waitedMs = Date.now() - waitStart;
-			for (const t of tasks) t.poll();
-			let head = `timed out after ${formatDuration(waitedMs)}`;
-			if (on) head = `woke on: ${on.rec.id} (${reason})`;
-			else if (reason === "abort") head = `cancelled after ${formatDuration(waitedMs)}`;
-			const tailLines = tailLimit(p.tail_lines);
-			const blocks = tasks.map((t) => readTask(t, { from: t.agentCursor, peek: false, tailLines }));
-			const main = (on ?? tasks[0]).rec;
-			const details: WaitDetails = {
-				phase: "done",
-				label: on ? main.label : labels,
-				id: main.id,
-				capMs,
-				waitedMs,
-				reason,
-				status: main.status,
-				exitCode: main.exitCode,
-			};
-			return { content: [{ type: "text", text: [head, ...blocks].join("\n\n") }], details };
 		},
 	});
 

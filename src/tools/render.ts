@@ -1,11 +1,9 @@
-// TUI renderers for the task tools: name tasks by label, show human durations,
-// and a live "waiting" line for task_wait.
+// TUI renderers for the task tools: name tasks by label and show human durations.
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text, type Component } from "@earendil-works/pi-tui";
 import type { Runtime } from "../runtime.ts";
 import { formatDuration, oneLine } from "../text.ts";
-import { spinnerFrame } from "../ui.ts";
 
 /** Human duration for a millisecond cap: 600000 → "10m", 1500 → "1.5s". */
 export function humanMs(ms: number): string {
@@ -62,44 +60,4 @@ export interface ReadDetails {
 export function statusRow(d: ReadDetails, th: Theme): string {
 	const code = d.exitCode !== undefined ? ` exit ${d.exitCode}` : "";
 	return `${th.fg("dim", "·")} ${d.label} ${d.status}${code}`;
-}
-
-/** Details task_wait sends while waiting (via onUpdate) and when done. */
-export interface WaitDetails {
-	phase: "waiting" | "done";
-	/** Labels of the waited tasks while waiting; the task the wait ended on when done. */
-	label: string;
-	id: string;
-	waitedMs: number;
-	/** Wall-clock start of the wait, so live rows can tick between updates. */
-	startedAt?: number;
-	capMs: number;
-	last?: string;
-	/** Why the wait ended: a task exited, its output matched `until`, the timeout passed, or Esc. */
-	reason?: "exit" | "match" | "timeout" | "abort";
-	status?: string;
-	exitCode?: number;
-}
-
-export function waitLine(d: WaitDetails, th: Theme, now = Date.now()): string {
-	// Live rows tick between updates: derive elapsed from the wait's start time.
-	const waitedMs = d.phase === "waiting" && d.startedAt !== undefined ? Math.max(d.waitedMs, now - d.startedAt) : d.waitedMs;
-	const waited = formatDuration(waitedMs);
-	if (d.phase === "waiting") {
-		const tail = d.last ? th.fg("dim", ` │ ${oneLine(d.last, 80)}`) : "";
-		return `${th.fg("accent", spinnerFrame(now))} waiting for ${d.label} ${th.fg("dim", `· ${waited} of ${humanMs(d.capMs)}`)}${tail}`;
-	}
-	switch (d.reason) {
-		case "exit": {
-			const code = d.exitCode !== undefined ? ` exit ${d.exitCode}` : "";
-			const mark = d.status === "completed" ? th.fg("success", "✓") : th.fg("error", "✗");
-			return `${mark} ${d.label} ${d.status}${code} ${th.fg("dim", `· waited ${waited}`)}`;
-		}
-		case "match":
-			return `${th.fg("success", "✓")} ${d.label} output matched ${th.fg("dim", `· waited ${waited}`)}`;
-		case "abort":
-			return `${th.fg("dim", "■")} wait cancelled ${th.fg("dim", `· ${waited}`)}`;
-		default:
-			return `${th.fg("warning", "…")} still running ${th.fg("dim", `· waited ${waited} (timeout)`)}`;
-	}
 }

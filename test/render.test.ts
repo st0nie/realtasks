@@ -4,10 +4,9 @@ import { backgroundInput, registerShortcuts } from "../src/commands.ts";
 import { resolveConfig } from "../src/config.ts";
 import { Runtime } from "../src/runtime.ts";
 import { backgroundHint, foregroundWindowMs, registerBash } from "../src/tools/bash.ts";
-import { humanMs, inputPreview, statusRow, waitLine } from "../src/tools/render.ts";
+import { humanMs, inputPreview, statusRow } from "../src/tools/render.ts";
 
 const th = { fg: (_c: string, s: string) => s, bold: (s: string) => s } as unknown as Theme;
-const base = { label: "npm test", id: "b7f3k9a2", capMs: 600_000 };
 
 describe("render helpers", () => {
 	test("humanMs never shows raw milliseconds for real caps", () => {
@@ -16,18 +15,6 @@ describe("render helpers", () => {
 		expect(humanMs(1_500)).toBe("1.5s");
 		expect(humanMs(3_600_000)).toBe("1h");
 		expect(humanMs(90_000)).toBe("1m30s");
-	});
-	test("waiting line shows label, elapsed, cap and last output", () => {
-		const l = waitLine({ ...base, phase: "waiting", waitedMs: 72_000, last: "test 31 ok" }, th, 0);
-		expect(l).toBe("· waiting for npm test · 1m12s of 10m │ test 31 ok");
-	});
-	test("done lines say why the wait ended", () => {
-		expect(waitLine({ ...base, phase: "done", waitedMs: 74_000, reason: "exit", status: "completed", exitCode: 0 }, th)).toBe(
-			"✓ npm test completed exit 0 · waited 1m14s",
-		);
-		expect(waitLine({ ...base, phase: "done", waitedMs: 3_000, reason: "match" }, th)).toBe("✓ npm test output matched · waited 3s");
-		expect(waitLine({ ...base, phase: "done", waitedMs: 600_000, reason: "timeout" }, th)).toBe("… still running · waited 10m00s (timeout)");
-		expect(waitLine({ ...base, phase: "done", waitedMs: 4_000, reason: "abort" }, th)).toBe("■ wait cancelled · 4s");
 	});
 	test("collapsed task_output row is the task status", () => {
 		expect(statusRow({ label: "npm test", id: "b7f3k9a2", status: "failed", exitCode: 1, cursor: 0 }, th)).toBe("· npm test failed exit 1");
